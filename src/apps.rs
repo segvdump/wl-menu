@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 const LOG_PREFIX: &str = "wl-menu";
 
 /// Scan installed applications and return menu rows under `apps`.
-pub fn scan_apps() -> Vec<MenuItem> {
+/// `launch` is the `[apps] launch` template (`{}` = quoted desktop id); `None` auto-detects uwsm.
+pub fn scan_apps(launch: Option<&str>) -> Vec<MenuItem> {
     let desktop_env = desktop_env_string();
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -23,7 +24,7 @@ pub fn scan_apps() -> Vec<MenuItem> {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Some(parsed) = parse_desktop(&path, &desktop_env) else {
+            let Some(parsed) = parse_desktop(&path, &desktop_env, launch) else {
                 continue;
             };
             if !seen.insert(parsed.id.clone()) {
@@ -72,7 +73,7 @@ fn desktop_env_string() -> String {
         .join(":")
 }
 
-fn parse_desktop(path: &Path, desktop_env: &str) -> Option<MenuItem> {
+fn parse_desktop(path: &Path, desktop_env: &str, launch: Option<&str>) -> Option<MenuItem> {
     let text = fs::read_to_string(path).ok()?;
     let map = parse_desktop_kv(&text);
     let entry_type = map.get("Type").map(|s| s.as_str()).unwrap_or("Application");
@@ -119,10 +120,7 @@ fn parse_desktop(path: &Path, desktop_env: &str) -> Option<MenuItem> {
             aliases.push(word.to_string());
         }
     }
-    let action = format!(
-        "uwsm-app -- gtk-launch {}",
-        shell_quote(&format!("{id}.desktop"))
-    );
+    let action = launch_command(launch, &shell_quote(&format!("{id}.desktop")));
     Some(MenuItem {
         id: format!("apps.{id}"),
         parent: "apps".into(),
@@ -209,6 +207,20 @@ fn matches_desktop_env(
     true
 }
 
+/// uwsm-app needs a systemd user session managed by uwsm; elsewhere (dinit, runit, plain
+/// compositor start) fall back to gtk-launch. Checked in the spawned shell, so it never
+/// blocks menu open and always reflects the current session.
+fn launch_command(template: Option<&str>, quoted_id: &str) -> String {
+    match template {
+        Some(t) => t.replace("{}", quoted_id),
+        None => format!(
+            "if command -v uwsm-app >/dev/null 2>&1 && uwsm check is-active >/dev/null 2>&1; \
+             then exec uwsm-app -- gtk-launch {quoted_id}; \
+             else exec gtk-launch {quoted_id}; fi"
+        ),
+    }
+}
+
 fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
@@ -219,7 +231,7 @@ mod tests {
 
     #[test]
     fn scan_finds_system_apps() {
-        let apps = scan_apps();
+        let apps = scan_apps(None);
         assert!(
             !apps.is_empty(),
             "expected at least one .desktop app under XDG data dirs"
@@ -237,8 +249,20 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Test\nExec=true\nIcon=utilities-terminal\n",
         )
         .unwrap();
-        let item = parse_desktop(&path, "").unwrap();
+        let item = parse_desktop(&path, "", None).unwrap();
         assert_eq!(item.icon, "utilities-terminal");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_command_template_and_auto() {
+        assert_eq!(
+            launch_command(Some("setsid -f gtk-launch {}"), "'a b.desktop'"),
+            "setsid -f gtk-launch 'a b.desktop'"
+        );
+        let auto = launch_command(None, "'x.desktop'");
+        assert!(auto.contains("uwsm check is-active"));
+        assert!(auto.contains("exec uwsm-app -- gtk-launch 'x.desktop'"));
+        assert!(auto.contains("else exec gtk-launch 'x.desktop'"));
     }
 }

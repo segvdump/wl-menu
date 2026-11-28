@@ -26,6 +26,11 @@ repeat_rate = 30
 # [confirm]
 # default = "cancel"
 
+# Launch command for apps-provider entries; {} is the quoted desktop file id.
+# Default: uwsm-app inside a uwsm session, plain gtk-launch otherwise.
+# [apps]
+# launch = "setsid -f gtk-launch {}"
+
 [theme]
 scrim = "rgba(11, 12, 22, 0.5)"
 background = "rgba(11, 12, 22, 0.95)"

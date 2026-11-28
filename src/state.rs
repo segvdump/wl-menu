@@ -151,7 +151,7 @@ impl MenuSession {
         }
         debug::log(format!("ensure_provider: loading {provider:?} for menu {menu_id:?}"));
         if provider == "apps" {
-            let apps = apps::scan_apps();
+            let apps = apps::scan_apps(self.config.apps_launch.as_deref());
             debug::log(format!("ensure_provider: merge_apps count={}", apps.len()));
             self.tree.merge_apps(apps);
             return;

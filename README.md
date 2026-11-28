@@ -42,6 +42,8 @@ Load order: built-in defaults, then `include` files in listed order, then the pr
 
 See `wl-menu.toml.example`.
 
+`[apps] launch`: command used to start apps-provider entries, `{}` is replaced by the quoted desktop file id (e.g. `"setsid -f gtk-launch {}"`, `"app2unit -- {}"`). Unset: `uwsm-app -- gtk-launch` when a uwsm session is active (systemd), plain `gtk-launch` otherwise (dinit, runit, OpenRC, compositor started without uwsm).
+
 ## Menu data
 
 Default: `$XDG_CONFIG_HOME/wl-menu/menu.jsonc`. Override with `menu` in the config. See `menu.jsonc.example`.

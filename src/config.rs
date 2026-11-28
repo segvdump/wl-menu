@@ -39,6 +39,11 @@ repeat_rate = 30
 # [confirm]
 # default = "cancel"
 
+# Launch command for apps-provider entries; {} is the quoted desktop file id.
+# Default: uwsm-app inside a uwsm session, plain gtk-launch otherwise.
+# [apps]
+# launch = "setsid -f gtk-launch {}"
+
 [theme]
 scrim = "rgba(11, 12, 22, 0.5)"
 background = "rgba(11, 12, 22, 0.95)"
@@ -57,6 +62,8 @@ pub struct Config {
     pub font: FontConfig,
     pub input: InputConfig,
     pub confirm: ConfirmConfig,
+    /// `[apps] launch` template; `None` auto-detects uwsm at launch time.
+    pub apps_launch: Option<String>,
     /// Primary config file used on load and reload.
     pub source_path: Option<PathBuf>,
     /// JSONC menu tree path.
@@ -158,6 +165,7 @@ impl Default for Config {
                 repeat_rate: 30,
             },
             confirm: ConfirmConfig::default(),
+            apps_launch: None,
             source_path: None,
             menu_path: default_menu_path(),
         }
@@ -236,6 +244,9 @@ impl Config {
         }
         if let Some(confirm) = file.confirm {
             self.confirm = self.confirm.merge(confirm);
+        }
+        if let Some(launch) = file.apps.and_then(|a| a.launch) {
+            self.apps_launch = Some(launch).filter(|l| !l.trim().is_empty());
         }
         self
     }
@@ -334,6 +345,12 @@ struct FileConfig {
     font: Option<FontFile>,
     input: Option<InputFile>,
     confirm: Option<ConfirmFile>,
+    apps: Option<AppsFile>,
+}
+
+#[derive(Default, Deserialize)]
+struct AppsFile {
+    launch: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
