@@ -1,4 +1,4 @@
-//! Wayland layer-shell host and daemon event loop for wl-menu.
+//! Wayland layer-shell lifecycle, input handling, and daemon event loop for wl-menu.
 
 use crate::config::{Config, InputConfig};
 use crate::debug;
@@ -71,24 +71,7 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
         })
         .map_err(|_| ())?;
 
-    let surface = compositor.create_surface(&qh, ());
-    let layer_surface = layer_shell.get_layer_surface(
-        &surface,
-        None,
-        zwlr_layer_shell_v1::Layer::Overlay,
-        NAMESPACE.to_string(),
-        &qh,
-        (),
-    );
-
-    use zwlr_layer_surface_v1::Anchor;
-    layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer_surface.set_keyboard_interactivity(
-        zwlr_layer_surface_v1::KeyboardInteractivity::None,
-    );
-    layer_surface.set_size(0, 0);
-    layer_surface.set_exclusive_zone(-1);
-    surface.commit();
+    let (surface, layer_surface) = create_layer_surface(&compositor, &layer_shell, &qh);
 
     seat.get_keyboard(&qh, ());
     seat.get_pointer(&qh, ());
@@ -107,6 +90,8 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
         height: 0,
         configured: false,
         compositor,
+        layer_shell,
+        surface_closed: false,
         surface,
         layer_surface,
         shm,
@@ -137,6 +122,34 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
 
     eprintln!("{LOG_PREFIX}: daemon ready on {} (debug={})", socket_path.display(), crate::debug::enabled());
     event_loop.run(None, &mut app, |_| {}).map_err(|_| ())
+}
+
+/// Create an unconfigured overlay using the compositor-selected output.
+fn create_layer_surface(
+    compositor: &wl_compositor::WlCompositor,
+    layer_shell: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    qh: &QueueHandle<App>,
+) -> (wl_surface::WlSurface, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1) {
+    let surface = compositor.create_surface(qh, ());
+    let layer_surface = layer_shell.get_layer_surface(
+        &surface,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        NAMESPACE.to_string(),
+        qh,
+        (),
+    );
+
+    use zwlr_layer_surface_v1::Anchor;
+    layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    layer_surface.set_keyboard_interactivity(
+        zwlr_layer_surface_v1::KeyboardInteractivity::None,
+    );
+    layer_surface.set_size(0, 0);
+    layer_surface.set_exclusive_zone(-1);
+    surface.commit();
+
+    (surface, layer_surface)
 }
 
 struct KeyboardState {
@@ -209,6 +222,8 @@ struct App {
     height: u32,
     configured: bool,
     compositor: wl_compositor::WlCompositor,
+    layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    surface_closed: bool,
     surface: wl_surface::WlSurface,
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     shm: wl_shm::WlShm,
@@ -293,7 +308,17 @@ impl App {
         }
     }
 
+    /// Restore a closed overlay on demand and sync focus with menu visibility.
     fn sync_keyboard_interactivity(&mut self) {
+        if self.surface_closed {
+            if !self.session.visible {
+                return;
+            }
+            // A closed layer cannot be reused; wait for the new configure before drawing.
+            (self.surface, self.layer_surface) =
+                create_layer_surface(&self.compositor, &self.layer_shell, &self.qhandle);
+            self.surface_closed = false;
+        }
         let mode = if self.session.visible {
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
         } else {
@@ -834,6 +859,7 @@ impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for App {
 }
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
+    /// Apply configure events and retire overlays closed by the compositor.
     fn event(
         state: &mut Self,
         layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -842,6 +868,10 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Ignore queued events from a surface that has already been replaced or closed.
+        if layer_surface != &state.layer_surface || state.surface_closed {
+            return;
+        }
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 layer_surface.ack_configure(serial);
@@ -858,7 +888,15 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 state.configured = true;
                 state.present();
             }
-            zwlr_layer_surface_v1::Event::Closed => {}
+            zwlr_layer_surface_v1::Event::Closed => {
+                // Output removal makes the layer permanently unusable, even while hidden.
+                state.configured = false;
+                state.surface_closed = true;
+                state.session.close();
+                state.reset_keyboard_tracking();
+                layer_surface.destroy();
+                state.surface.destroy();
+            }
             _ => {}
         }
     }
@@ -973,6 +1011,163 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             wl_pointer::Event::Frame => state.flush_scroll(),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwlr_layer_surface_v1::Event;
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for App {
+        /// The regression check constructs globals directly and receives no registry events.
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// A compositor closure must allow both open and toggle to create a fresh layer.
+    #[test]
+    fn closed_overlay_recovers_on_open_and_toggle() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<App>();
+        let qh = queue.handle();
+        // Construct real client proxies without requiring a running compositor.
+        let registry = conn.display().get_registry(&qh, ());
+        let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 6, &qh, ());
+        let shm = registry.bind::<wl_shm::WlShm, _, _>(2, 1, &qh, ());
+        let layer_shell =
+            registry.bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(3, 4, &qh, ());
+        let (surface, layer_surface) = create_layer_surface(&compositor, &layer_shell, &qh);
+        let (ipc_socket, _ipc_peer) = UnixStream::pair().unwrap();
+        let config = Config {
+            menu_path: PathBuf::from("/dev/null"),
+            ..Config::default()
+        };
+        let session = MenuSession::new(config.clone());
+        let mut app = App {
+            // The IPC listener is unused: requests below go through dispatch_ipc directly.
+            ipc_listener: UnixListener::from(OwnedFd::from(ipc_socket)),
+            card: CardLayout::compute(&session, 0, 0),
+            session,
+            config: config.clone(),
+            font: None,
+            width: 0,
+            height: 0,
+            configured: false,
+            compositor,
+            layer_shell,
+            surface_closed: false,
+            surface,
+            layer_surface,
+            shm,
+            pool: None,
+            buffer: None,
+            mmap: None,
+            buffer_width: 0,
+            buffer_height: 0,
+            keyboard: KeyboardState::new(config.input),
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_armed: true,
+            pointer_disarm_at: None,
+            pointer_press_index: None,
+            submenu_gate: false,
+            scroll: ScrollAccum::new(),
+            qhandle: qh.clone(),
+        };
+
+        // Deliver simulated compositor events through the production handler.
+        let dispatch = |app: &mut App, layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, event| {
+            App::event(app, layer, event, &(), &conn, &qh);
+        };
+
+        // Exercise both buffer reuse and resizing across consecutive recoveries.
+        for (visible, width, height) in [(false, 64, 48), (true, 96, 72)] {
+            for request in [
+                IpcRequest::Open {
+                    menu: "root".into(),
+                },
+                IpcRequest::Toggle {
+                    menu: "root".into(),
+                },
+            ] {
+                app.session.visible = visible;
+                app.configured = true;
+                app.keyboard.held_keys.insert(42);
+                let closed_layer = app.layer_surface.clone();
+                let closed_surface = app.surface.clone();
+                dispatch(&mut app, &closed_layer, Event::Closed);
+                assert!(app.surface_closed);
+                assert!(!app.configured);
+                assert!(!app.session.visible);
+                assert!(app.keyboard.held_keys.is_empty());
+
+                // Hidden close/ping must not recreate a layer while outputs may be absent.
+                assert!(app.dispatch_ipc(IpcRequest::Close).ok);
+                assert!(app.dispatch_ipc(IpcRequest::Ping).ok);
+                assert_eq!(app.surface, closed_surface);
+
+                // Clear the previous frame so stale pixels cannot pass the redraw check.
+                if let Some(frame) = &mut app.mmap {
+                    frame.fill(0);
+                }
+                assert!(app.dispatch_ipc(request).ok);
+                assert!(app.session.visible);
+                assert!(!app.surface_closed);
+                assert!(
+                    !app.configured,
+                    "wait for a fresh configure before attaching a buffer"
+                );
+                assert_ne!(app.surface, closed_surface);
+                assert_ne!(app.layer_surface, closed_layer);
+
+                // Late events from the retired layer must not alter the replacement.
+                dispatch(
+                    &mut app,
+                    &closed_layer,
+                    Event::Configure {
+                        serial: 1,
+                        width: 32,
+                        height: 24,
+                    },
+                );
+                assert!(!app.configured);
+                if let Some(frame) = &app.mmap {
+                    assert!(frame.iter().all(|&byte| byte == 0));
+                }
+
+                let current_layer = app.layer_surface.clone();
+                dispatch(
+                    &mut app,
+                    &current_layer,
+                    Event::Configure {
+                        serial: 2,
+                        width,
+                        height,
+                    },
+                );
+                assert!(app.configured);
+                assert_eq!((app.width, app.height), (width, height));
+                assert_eq!((app.buffer_width, app.buffer_height), (width, height));
+                assert!(app.buffer.is_some());
+                let frame = app.mmap.as_ref().unwrap();
+                assert_eq!(frame.len(), (width * height * 4) as usize);
+                assert!(frame.iter().skip(3).step_by(4).any(|&alpha| alpha != 0));
+
+                // A delayed close must leave the newly drawn menu active.
+                dispatch(&mut app, &closed_layer, Event::Closed);
+                assert!(app.configured && app.session.visible && !app.surface_closed);
+                assert_eq!(app.layer_surface, current_layer);
+            }
         }
     }
 }
