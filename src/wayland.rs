@@ -13,7 +13,7 @@ use memmap2::MmapMut;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -729,8 +729,7 @@ fn copy_pixmap_to_mmap(pixmap: &tiny_skia::Pixmap, mmap: &mut MmapMut, width: u3
 }
 
 fn create_memfd(size: usize) -> std::io::Result<OwnedFd> {
-    let path = format!("/wl-menu-{}", std::process::id());
-    let fd = unsafe { libc::memfd_create(path.as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"wl-menu".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -916,11 +915,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 if format != WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
                     return;
                 }
-                let owned = unsafe { OwnedFd::from_raw_fd(fd.as_raw_fd()) };
                 let keymap = unsafe {
                     xkb::Keymap::new_from_fd(
                         &state.keyboard.context,
-                        owned,
+                        fd,
                         size as usize,
                         xkb::KEYMAP_FORMAT_TEXT_V1,
                         0,
