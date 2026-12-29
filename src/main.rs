@@ -6,11 +6,12 @@ mod debug;
 mod icons;
 mod ipc;
 mod menu;
+mod password;
 mod render;
 mod state;
 mod wayland;
 
-use clap::{Parser, Subcommand};
+use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use config::Config;
 use ipc::{client_call, socket_path, IpcRequest, IpcResponse};
 use std::path::PathBuf;
@@ -31,6 +32,15 @@ struct Args {
     /// Config file (default: $XDG_CONFIG_HOME/wl-menu/wl-menu.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Ask for a masked text and print it to stdout, without the daemon.
+    /// Exit code: 0 confirmed, 1 cancelled, 2 error
+    #[arg(long, requires = "prompt", conflicts_with = "daemon")]
+    password: bool,
+
+    /// Text shown above the masked field, one or more lines
+    #[arg(long, requires = "password", allow_hyphen_values = true)]
+    prompt: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -55,6 +65,14 @@ enum CommandKind {
 
 fn main() {
     let args = Args::parse();
+    if let Some(prompt) = &args.prompt {
+        if args.command.is_some() {
+            Args::command()
+                .error(ErrorKind::ArgumentConflict, "--password cannot be used with a subcommand")
+                .exit();
+        }
+        std::process::exit(password::run(prompt, args.config));
+    }
     if args.daemon || args.command.is_none() {
         run_daemon(args.config.as_deref());
         return;

@@ -32,6 +32,33 @@ wl-menu ping
 
 `--config` selects the primary TOML file.
 
+## Password prompt
+
+```bash
+wl-menu --password --prompt "Fake prompt:"
+```
+
+Shows the prompt (plain text, wrapped, one or more lines) and a masked field. It runs on its own, without the daemon, and uses the theme of the config file.
+
+- Enter prints the text and a newline to stdout, exit code 0.
+- Esc, or the compositor closing the window, prints nothing, exit code 1.
+- Errors (no compositor, no font, prompt too long for the screen) print nothing to stdout, exit code 2.
+
+The text is never saved or logged, even with `WL_MENU_DEBUG` or `WAYLAND_DEBUG` set, and its buffer is zeroed after use. Copies held by the compositor, the Wayland libraries and the reader of stdout are out of its control. At most 1023 bytes are accepted, the OpenSSH limit.
+
+OpenSSH passes the prompt as the first argument, so it needs a small executable script:
+
+```sh
+#!/bin/sh
+exec wl-menu --password --prompt "$1"
+```
+
+```bash
+export SSH_ASKPASS=/path/to/script SSH_ASKPASS_REQUIRE=prefer
+```
+
+OpenSSH uses the same program for yes/no questions (e.g. unknown host keys): the answer is masked too.
+
 ## Config
 
 Default: `$XDG_CONFIG_HOME/wl-menu/wl-menu.toml` (`~/.config/wl-menu/wl-menu.toml` if `XDG_CONFIG_HOME` is unset). If that file is missing, the daemon writes a seed copy on first start. `--config` does not create files.

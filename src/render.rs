@@ -1,6 +1,6 @@
 //! tiny-skia rendering for the wl-menu overlay (card, rows, icons, text).
 
-use crate::config::{FontConfig, Theme};
+use crate::config::{Config, FontConfig, Theme};
 use crate::icons::is_file_or_theme_icon;
 use crate::state::{ActionConfirm, MenuSession};
 use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
@@ -140,6 +140,103 @@ pub fn render_frame(
     }
 
     pixmap
+}
+
+/// Render the password prompt: the whole text, wrapped, above a masked field.
+/// None when it does not fit the screen.
+pub fn render_password(
+    width: u32,
+    height: u32,
+    config: &Config,
+    font: &Font,
+    prompt: &str,
+    typed: usize,
+) -> Option<Pixmap> {
+    // Twice the menu padding: the field has its own border and needs room around it.
+    let padding = config.layout.padding * 2.0;
+    let size = config.font.size;
+    let card_w = config.layout.width.min(width as f32);
+    let inner_w = card_w - padding * 2.0;
+    let x = (width as f32 - card_w) * 0.5;
+
+    let mut text = Layout::new(CoordinateSystem::PositiveYDown);
+    let mut settings = LayoutSettings {
+        max_width: Some(inner_w),
+        line_height: 1.3,
+        ..LayoutSettings::default()
+    };
+    text.reset(&settings);
+    text.append(&[font], &TextStyle::new(prompt, size, 0));
+    let base_h = padding * 3.0 + text.height() + config.layout.row_height;
+    if inner_w < size || base_h > height as f32 {
+        return None;
+    }
+    // The field grows with the typed text; once the screen is full it shows the last lines.
+    let dot = size * 0.4;
+    let step = size * 0.75;
+    let line_h = size * 1.25;
+    let inset = size * 0.75;
+    let per_line = (((inner_w - inset * 2.0) / step) as usize).max(1);
+    let lines = typed.div_ceil(per_line).max(1);
+    let shown = lines.min(1 + ((height as f32 - padding * 2.0 - base_h) / line_h) as usize);
+    let extra_h = line_h * (shown - 1) as f32;
+    let field_h = config.layout.row_height + extra_h;
+    let card_h = base_h + extra_h;
+    let y = (height as f32 * 0.18).min((height as f32 - card_h) * 0.5);
+    // Lay out again now that the position is known.
+    settings.x = x + padding;
+    settings.y = y + padding;
+    text.reset(&settings);
+    text.append(&[font], &TextStyle::new(prompt, size, 0));
+
+    let theme = &config.theme;
+    let radius = config.border_radius();
+    let border = Some((theme.border, 1.0));
+    let mut pixmap = Pixmap::new(width, height)?;
+    pixmap.fill(theme.scrim);
+    draw_round_rect(&mut pixmap, x, y, card_w, card_h, radius, theme.background, border);
+    draw_layout(&mut pixmap, font, &text, theme.text);
+
+    // The accent colour marks the field as the active element.
+    let accent = theme.selected_text;
+    let field_y = y + card_h - padding - field_h;
+    draw_round_rect(
+        &mut pixmap,
+        x + padding,
+        field_y,
+        inner_w,
+        field_h,
+        radius,
+        theme.selected_background,
+        Some((with_alpha(accent, 0.7), 1.5)),
+    );
+    let text_x = x + padding + inset;
+    let line_y = |line: usize| field_y + config.layout.row_height * 0.5 + line_h * line as f32;
+    let on_screen = typed - (lines - shown) * per_line;
+    for index in 0..on_screen {
+        draw_round_rect(
+            &mut pixmap,
+            text_x + step * (index % per_line) as f32,
+            line_y(index / per_line) - dot * 0.5,
+            dot,
+            dot,
+            dot * 0.5,
+            accent,
+            None,
+        );
+    }
+    let caret_x = text_x + step * (on_screen - (shown - 1) * per_line) as f32;
+    draw_round_rect(
+        &mut pixmap,
+        caret_x,
+        line_y(shown - 1) - size * 0.5,
+        2.0,
+        size,
+        1.0,
+        theme.text,
+        None,
+    );
+    Some(pixmap)
 }
 
 /// Confirm body: only Yes / Cancel rows (prompt lives in the header).
@@ -362,6 +459,10 @@ fn draw_text(
         ..LayoutSettings::default()
     });
     layout.append(&[font], &TextStyle::new(text, size, 0));
+    draw_layout(pixmap, font, &layout, color);
+}
+
+fn draw_layout(pixmap: &mut Pixmap, font: &Font, layout: &Layout, color: Color) {
     for glyph in layout.glyphs() {
         let (_, bitmap) = font.rasterize_config(glyph.key);
         blit_glyph(
@@ -446,4 +547,67 @@ fn with_alpha(color: Color, alpha: f32) -> Color {
     let mut out = color;
     out.set_alpha(alpha);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// First and last row that differ from the scrim, checking the card's side margins.
+    fn card_rows(frame: &Pixmap, config: &Config) -> (usize, usize) {
+        let width = frame.width() as usize;
+        let card_x = (width - config.layout.width as usize) / 2;
+        let scrim = frame.pixels()[0];
+        let mut rows = Vec::new();
+        for (y, row) in frame.pixels().chunks(width).enumerate() {
+            // Nothing may be drawn outside the card (1px for the border).
+            assert!(row[..card_x - 1].iter().all(|pixel| *pixel == scrim), "row {y}");
+            assert!(row[width - card_x + 1..].iter().all(|pixel| *pixel == scrim), "row {y}");
+            if row[width / 2] != scrim {
+                rows.push(y);
+            }
+        }
+        (rows[0], rows[rows.len() - 1])
+    }
+
+    #[test]
+    fn password_card_grows_with_the_prompt() {
+        let config = Config::default();
+        let font = load_font(&config.font).expect("a font from fontconfig");
+        let render = |prompt: &str, height| {
+            render_password(1000, height, &config, &font, prompt, 3)
+        };
+        let card_height = |prompt: &str| {
+            let (top, bottom) = card_rows(&render(prompt, 800).unwrap(), &config);
+            bottom - top
+        };
+
+        let one = card_height("Fake prompt:");
+        assert!(card_height("Fake\nprompt\non four\nlines:") > one);
+        assert!(card_height(&"fake words ".repeat(30)) > one);
+        // A single token longer than the card, like a path or a fingerprint.
+        assert!(card_height(&"x".repeat(200)) > one);
+
+        // Never show a cut prompt.
+        assert!(render(&"line\n".repeat(200), 800).is_none());
+        assert!(render("Fake prompt:", 20).is_none());
+    }
+
+    #[test]
+    fn password_field_shows_the_count_only() {
+        let config = Config::default();
+        let font = load_font(&config.font).expect("a font from fontconfig");
+        let render = |typed| render_password(1000, 800, &config, &font, "Fake:", typed).unwrap();
+        let bottom = |typed| card_rows(&render(typed), &config).1;
+        assert!(bottom(100) > bottom(1), "the field grows with long input");
+        // Every key is visible, across line changes and up to the longest input.
+        let narrow = |typed| render_password(430, 300, &config, &font, "Fake:", typed).unwrap();
+        for typed in (1..=80).chain(1000..=1023) {
+            assert!(narrow(typed) != narrow(typed - 1), "{typed}");
+        }
+        assert!(bottom(1023) < 799);
+        // On a screen that fits one line only, the last line is shown.
+        let small = |typed| render_password(1000, 130, &config, &font, "Fake:", typed).unwrap();
+        assert!(small(1000) != small(1001));
+    }
 }

@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev fontconfig fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check tag matches Cargo.toml version

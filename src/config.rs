@@ -396,7 +396,7 @@ fn config_dir() -> PathBuf {
     xdg_config_home().join("wl-menu")
 }
 
-fn default_config_path() -> PathBuf {
+pub(crate) fn default_config_path() -> PathBuf {
     config_dir().join("wl-menu.toml")
 }
 

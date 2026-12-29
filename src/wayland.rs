@@ -3,6 +3,7 @@
 use crate::config::{Config, InputConfig};
 use crate::debug;
 use crate::ipc::{self, IpcRequest, IpcResponse};
+use crate::password::{PasswordPrompt, Secret, Status};
 use crate::render::{self, CardLayout};
 use crate::state::MenuSession;
 use calloop::timer::{TimeoutAction, Timer};
@@ -35,6 +36,44 @@ const NAMESPACE: &str = "wl-menu";
 pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
     let listener = ipc::bind_listener(&socket_path).map_err(|_| ())?;
     listener.set_nonblocking(true).map_err(|_| ())?;
+    let (mut event_loop, mut app) = start(config, Some(listener), None)?;
+    eprintln!("{LOG_PREFIX}: daemon ready on {} (debug={})", socket_path.display(), crate::debug::enabled());
+    event_loop.run(None, &mut app, |_| {}).map_err(|_| ())
+}
+
+/// Show one password prompt. Returns the typed text, or None when cancelled.
+pub fn run_password(config: Config, prompt: PasswordPrompt) -> Result<Option<Secret>, ()> {
+    let (mut event_loop, mut app) = start(config, None, Some(prompt))?;
+    if app.font.is_none() {
+        // The prompt would be invisible.
+        return Err(());
+    }
+    app.session.visible = true;
+    app.sync_keyboard_interactivity();
+
+    let signal = event_loop.get_signal();
+    event_loop
+        .run(None, &mut app, |app| {
+            if app.password.as_ref().is_some_and(|prompt| prompt.status != Status::Typing) {
+                signal.stop();
+            }
+        })
+        .map_err(|err| eprintln!("{LOG_PREFIX}: wayland connection lost: {err}"))?;
+
+    let prompt = app.password.take().ok_or(())?;
+    match prompt.status {
+        Status::Confirmed => Ok(Some(prompt.into_secret())),
+        Status::Cancelled => Ok(None),
+        Status::Typing | Status::Failed => Err(()),
+    }
+}
+
+/// Connect to the compositor and create the overlay shared by the daemon and the prompt.
+fn start(
+    config: Config,
+    ipc_listener: Option<UnixListener>,
+    password: Option<PasswordPrompt>,
+) -> Result<(EventLoop<'static, App>, App), ()> {
     let conn = Connection::connect_to_env().map_err(|err| {
         eprintln!("{LOG_PREFIX}: wayland connect failed: {err}");
     })?;
@@ -56,7 +95,7 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
         .bind::<wl_seat::WlSeat, _, _>(&qh, 1..=9, ())
         .map_err(|_| ())?;
 
-    let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|_| ())?;
+    let event_loop: EventLoop<App> = EventLoop::try_new().map_err(|_| ())?;
 
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
@@ -81,8 +120,9 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
         eprintln!("{LOG_PREFIX}: menu font not found, text disabled");
     }
 
-    let mut app = App {
-        ipc_listener: listener,
+    let app = App {
+        ipc_listener,
+        password,
         session: MenuSession::new(config.clone()),
         config: config.clone(),
         font,
@@ -120,8 +160,7 @@ pub fn run_daemon(config: Config, socket_path: PathBuf) -> Result<(), ()> {
         qhandle: qh,
     };
 
-    eprintln!("{LOG_PREFIX}: daemon ready on {} (debug={})", socket_path.display(), crate::debug::enabled());
-    event_loop.run(None, &mut app, |_| {}).map_err(|_| ())
+    Ok((event_loop, app))
 }
 
 /// Create an unconfigured overlay using the compositor-selected output.
@@ -214,7 +253,9 @@ impl ScrollAccum {
 }
 
 struct App {
-    ipc_listener: UnixListener,
+    /// None in password mode, which leaves the daemon socket alone.
+    ipc_listener: Option<UnixListener>,
+    password: Option<PasswordPrompt>,
     session: MenuSession,
     config: Config,
     font: Option<Font>,
@@ -251,7 +292,10 @@ struct App {
 impl App {
     fn accept_ipc(&mut self) {
         loop {
-            match self.ipc_listener.accept() {
+            let Some(listener) = &self.ipc_listener else {
+                return;
+            };
+            match listener.accept() {
                 Ok((stream, _)) => self.handle_ipc(stream),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) => {
@@ -353,6 +397,25 @@ impl App {
         // fresh configure ("layerSurface was not configured, but a buffer was
         // attached"), so the second IPC open would fail.
         self.sync_input_region();
+        if let (Some(prompt), Some(font)) = (&mut self.password, &self.font) {
+            let typed = prompt.typed_chars();
+            match render::render_password(
+                self.width,
+                self.height,
+                &self.config,
+                font,
+                &prompt.text,
+                typed,
+            ) {
+                Some(frame) => self.blit(&frame),
+                None => {
+                    // A cut prompt could hide what is being asked.
+                    eprintln!("{LOG_PREFIX}: the prompt does not fit the screen");
+                    prompt.status = Status::Failed;
+                }
+            }
+            return;
+        }
         self.card = CardLayout::compute(&self.session, self.width, self.height);
         let frame = render::render_frame(
             self.width,
@@ -615,7 +678,31 @@ impl App {
         self.clear_key_repeat();
     }
 
+    /// Password mode: never log here, not even in debug.
+    fn handle_password_key(&mut self, keycode: u32, state: wl_keyboard::KeyState) {
+        let (Some(prompt), Some(xkb_state)) = (&mut self.password, &self.keyboard.state) else {
+            return;
+        };
+        if !matches!(state, wl_keyboard::KeyState::Pressed) {
+            self.keyboard.held_keys.remove(&keycode);
+            return;
+        }
+        // The keyboard is bound twice, so every press arrives twice.
+        if !self.keyboard.held_keys.insert(keycode) {
+            return;
+        }
+        let xkb_keycode = Keycode::new(keycode);
+        prompt.press(
+            xkb_state.key_get_one_sym(xkb_keycode),
+            xkb_state.key_get_utf8(xkb_keycode),
+        );
+        self.present();
+    }
+
     fn handle_key(&mut self, keycode: u32, state: wl_keyboard::KeyState) {
+        if self.password.is_some() {
+            return self.handle_password_key(keycode, state);
+        }
         if !self.session.visible {
             return;
         }
@@ -892,6 +979,12 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 state.configured = false;
                 state.surface_closed = true;
                 state.session.close();
+                if let Some(prompt) = &mut state.password {
+                    // Enter may already have been handled in the same batch of events.
+                    if prompt.status == Status::Typing {
+                        prompt.status = Status::Cancelled;
+                    }
+                }
                 state.reset_keyboard_tracking();
                 layer_surface.destroy();
                 state.surface.destroy();
@@ -1053,7 +1146,8 @@ mod tests {
         let session = MenuSession::new(config.clone());
         let mut app = App {
             // The IPC listener is unused: requests below go through dispatch_ipc directly.
-            ipc_listener: UnixListener::from(OwnedFd::from(ipc_socket)),
+            ipc_listener: Some(UnixListener::from(OwnedFd::from(ipc_socket))),
+            password: None,
             card: CardLayout::compute(&session, 0, 0),
             session,
             config: config.clone(),
